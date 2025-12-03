@@ -1,0 +1,67 @@
+name: Build → Docker Hub → Deploy to EC2
+
+on:
+  push:
+    branches: [ main ]
+
+env:
+  IMAGE: ${{ secrets.DOCKER_IMAGE_NAME }}  # ej: tuusuario/mvp-apache
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.set-image.outputs.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+
+      - name: Set image output
+        id: set-image
+        run: echo "::set-output name=image::${{ env.IMAGE }}:latest"
+
+  deploy-to-ec2:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (to access deploy script)
+        uses: actions/checkout@v4
+
+      - name: Install ssh client
+        run: sudo apt-get update && sudo apt-get install -y openssh-client
+
+      - name: Start ssh-agent and add key
+        uses: webfactory/ssh-agent@v0.7.0
+        with:
+          ssh-private-key: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+
+      - name: Copy and execute deploy script on EC2
+        env:
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_PORT: ${{ secrets.EC2_SSH_PORT || '22' }}
+          IMAGE_TAG: ${{ env.IMAGE }}:latest
+        run: |
+          echo "Copiando deploy script a $EC2_USER@$EC2_HOST..."
+          scp -P "$EC2_SSH_PORT" deploy/remote-deploy.sh "$EC2_USER@$EC2_HOST:/tmp/remote-deploy.sh"
+          echo "Ejecutando deploy script remoto..."
+          ssh -o StrictHostKeyChecking=no -p "$EC2_SSH_PORT" "$EC2_USER@$EC2_HOST" "chmod +x /tmp/remote-deploy.sh && sudo /tmp/remote-deploy.sh $IMAGE_TAG"
